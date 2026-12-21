@@ -1,1 +1,215 @@
+name: Build QuestStockfish APK
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.9'}
+      - name: Build Stockfish 19 for ARM64
+        run: |
+          git clone --depth 1 --branch sf_19 https://github.com/official-stockfish/Stockfish.git sf
+          export PATH="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
+          make -C sf/src -j$(nproc) build ARCH=armv8-dotprod COMP=ndk
+          mkdir -p app/src/main/jniLibs/arm64-v8a
+          cp sf/src/stockfish app/src/main/jniLibs/arm64-v8a/libstockfish.so
+      - name: Write app source
+        run: |
+          mkdir -p app/src/main/java/app/queststockfish
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+            namespace 'app.queststockfish'
+            compileSdk 34
+            defaultConfig {
+              applicationId 'app.queststockfish'
+              minSdk 32
+              targetSdk 34
+              versionCode 1
+              versionName '0.3'
+              ndk { abiFilters 'arm64-v8a' }
+            }
+            packaging { jniLibs { useLegacyPackaging true } }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" android:installLocation="auto">
+            <application android:label="QuestStockfish" android:extractNativeLibs="true">
+              <meta-data android:name="com.oculus.supportedDevices" android:value="quest3|quest3s"/>
+              <activity android:name=".MainActivity" android:exported="true">
+                <layout android:defaultWidth="1024dp" android:defaultHeight="640dp"/>
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/app/queststockfish/Fen.java <<'EOF'
+          package app.queststockfish;
+          public final class Fen {
+            /** Returns null if acceptable, otherwise the problem. */
+            public static String check(String fen) {
+              String[] p = fen.trim().split("\\s+");
+              if (p.length != 6 || fen.contains("\n")) return "FEN needs 6 fields";
+              String[] r = p[0].split("/", -1);
+              if (r.length != 8) return "Need 8 ranks";
+              int K = 0, k = 0;
+              for (int i = 0; i < 8; i++) {
+                int n = 0;
+                for (char c : r[i].toCharArray()) {
+                  if (c >= '1' && c <= '8') n += c - '0';
+                  else if ("prnbqkPRNBQK".indexOf(c) >= 0) n++;
+                  else return "Bad piece: " + c;
+                  if (c == 'K') K++;
+                  if (c == 'k') k++;
+                  if ((c == 'p' || c == 'P') && (i == 0 || i == 7)) return "Pawn on back rank";
+                }
+                if (n != 8) return "Rank " + (8 - i) + " is not 8 squares";
+              }
+              if (K != 1 || k != 1) return "Need one king each";
+              if (!p[1].matches("[wb]")) return "Side must be w or b";
+              if (!p[2].matches("-|K?Q?k?q?")) return "Bad castling field";
+              if (!p[3].matches("-|[a-h][36]")) return "Bad en passant field";
+              if (!p[4].matches("\\d{1,3}") || !p[5].matches("[1-9]\\d{0,3}")) return "Bad move counters";
+              return null;
+            }
+          }
+          EOF
+          cat > app/src/main/java/app/queststockfish/MainActivity.java <<'EOF'
+          package app.queststockfish;
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.text.InputType;
+          import android.widget.*;
+          import java.io.*;
+          import java.util.TreeMap;
+
+          public class MainActivity extends Activity {
+            private Process engine;
+            private Writer in;
+            private TextView out;
+            private boolean searching;
+            private final TreeMap<Integer, String> lines = new TreeMap<>();
+
+            @Override public void onCreate(Bundle b) {
+              super.onCreate(b);
+              LinearLayout v = new LinearLayout(this);
+              v.setOrientation(LinearLayout.VERTICAL);
+              v.setPadding(32, 32, 32, 32);
+              EditText fen = new EditText(this);
+              fen.setText("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
+              EditText depth = new EditText(this);
+              depth.setInputType(InputType.TYPE_CLASS_NUMBER);
+              depth.setText("18");
+              Button go = new Button(this);
+              go.setText("Analyze");
+              Button stop = new Button(this);
+              stop.setText("Stop");
+              out = new TextView(this);
+              out.setTextSize(20);
+              out.setTypeface(android.graphics.Typeface.MONOSPACE);
+              v.addView(fen); v.addView(depth); v.addView(go); v.addView(stop); v.addView(out);
+              ScrollView s = new ScrollView(this);
+              s.addView(v);
+              setContentView(s);
+              go.setOnClickListener(x -> {
+                String f = fen.getText().toString().trim();
+                String err = Fen.check(f);
+                if (err != null) { out.setText(err); return; }
+                if (searching) { out.setText("Press Stop first"); return; }
+                int d;
+                try { d = Math.max(1, Math.min(30, Integer.parseInt(depth.getText().toString()))); }
+                catch (NumberFormatException e) { d = 18; }
+                lines.clear();
+                searching = true;
+                out.setText(board(f) + "\nThinking...");
+                send("position fen " + f);
+                send("go depth " + d);
+              });
+              stop.setOnClickListener(x -> send("stop"));
+              start();
+            }
+
+            private void start() {
+              try {
+                engine = new ProcessBuilder(getApplicationInfo().nativeLibraryDir + "/libstockfish.so")
+                    .redirectErrorStream(true).start();
+                in = new OutputStreamWriter(engine.getOutputStream());
+                send("uci");
+                send("setoption name Threads value 2");
+                send("setoption name Hash value 64");
+                send("setoption name MultiPV value 3");
+                send("isready");
+                new Thread(() -> {
+                  try (BufferedReader r = new BufferedReader(new InputStreamReader(engine.getInputStream()))) {
+                    String l;
+                    while ((l = r.readLine()) != null) { String line = l; runOnUiThread(() -> read(line)); }
+                  } catch (IOException ignored) { }
+                  runOnUiThread(() -> { searching = false; out.append("\nEngine stopped"); });
+                }).start();
+              } catch (IOException e) { out.setText("Engine failed: " + e.getMessage()); }
+            }
+
+            private void read(String l) {
+              if (l.startsWith("bestmove")) { searching = false; out.append("\nBest move: " + l.split(" ")[1]); return; }
+              if (!l.startsWith("info ") || !l.contains(" pv ") || !l.contains(" score ")) return;
+              String[] t = l.split(" ");
+              String depth = "", score = "";
+              int n = 1;
+              for (int i = 0; i < t.length - 1; i++) {
+                if (t[i].equals("depth")) depth = t[i + 1];
+                if (t[i].equals("multipv")) n = Integer.parseInt(t[i + 1]);
+                if (t[i].equals("score")) score = t[i + 1].equals("mate")
+                    ? "mate " + t[i + 2] : String.format("%+.2f", Integer.parseInt(t[i + 2]) / 100.0);
+              }
+              lines.put(n, n + ". " + score + " d" + depth + ": " + l.substring(l.indexOf(" pv ") + 4));
+              String head = out.getText().toString().split("\n\n")[0];
+              out.setText(head + "\n\nScore is for the side to move\n" + String.join("\n", lines.values()));
+            }
+
+            private String board(String f) {
+              StringBuilder s = new StringBuilder();
+              for (String r : f.split(" ")[0].split("/")) {
+                for (char c : r.toCharArray()) {
+                  if (Character.isDigit(c)) for (int i = 0; i < c - '0'; i++) s.append(". ");
+                  else s.append(c).append(' ');
+                }
+                s.append('\n');
+              }
+              return s.toString();
+            }
+
+            private void send(String c) {
+              if (in == null) return;
+              try { in.write(c + "\n"); in.flush(); }
+              catch (IOException e) { out.setText("Engine error: " + e.getMessage()); }
+            }
+
+            @Override protected void onDestroy() {
+              send("quit");
+              if (engine != null) engine.destroy();
+              super.onDestroy();
+            }
+          }
+          EOF
+      - run: gradle :app:assembleDebug
+      - name: Publish APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk QuestStockfish.apk
+          gh release create "build-$GITHUB_RUN_NUMBER" QuestStockfish.apk --repo "$GITHUB_REPOSITORY" --title "QuestStockfish build $GITHUB_RUN_NUMBER" --notes "Debug APK. Includes Stockfish 19 (GPL-3.0): https://github.com/official-stockfish/Stockfish/tree/sf_19"
 
