@@ -45,6 +45,8 @@ jobs:
           EOF
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android" android:installLocation="auto">
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
             <application android:label="QuestStockfish" android:extractNativeLibs="true">
               <meta-data android:name="com.oculus.supportedDevices" android:value="quest3|quest3s"/>
               <activity android:name=".MainActivity" android:exported="true">
@@ -54,6 +56,7 @@ jobs:
                   <category android:name="android.intent.category.LAUNCHER"/>
                 </intent-filter>
               </activity>
+              <service android:name=".CaptureService" android:foregroundServiceType="mediaProjection" android:exported="false"/>
             </application>
           </manifest>
           EOF
@@ -99,6 +102,7 @@ jobs:
 
           public class MainActivity extends Activity {
             private Process engine;
+            private ImageView shot;
             private Writer in;
             private TextView out;
             private boolean searching;
@@ -122,6 +126,12 @@ jobs:
               out.setTextSize(20);
               out.setTypeface(android.graphics.Typeface.MONOSPACE);
               v.addView(fen); v.addView(depth); v.addView(go); v.addView(stop); v.addView(out);
+              Button cap = new Button(this);
+              cap.setText("Test screen capture (10 s delay)");
+              shot = new ImageView(this);
+              shot.setAdjustViewBounds(true);
+              v.addView(cap, 0); v.addView(shot, 1);
+              cap.setOnClickListener(x -> startActivityForResult(getSystemService(android.media.projection.MediaProjectionManager.class).createScreenCaptureIntent(), 1));
               ScrollView s = new ScrollView(this);
               s.addView(v);
               setContentView(s);
@@ -142,6 +152,21 @@ jobs:
               stop.setOnClickListener(x -> send("stop"));
               start();
             }
+
+            @Override protected void onActivityResult(int req, int res, android.content.Intent data) {
+              if (res != RESULT_OK) { out.setText("Capture not allowed"); return; }
+              CaptureService.image = null;
+              CaptureService.status = "Waiting. Switch to your game now.";
+              out.setText(CaptureService.status);
+              startForegroundService(new android.content.Intent(this, CaptureService.class).putExtra("code", res).putExtra("data", data));
+              shot.postDelayed(this::showShot, 12000);
+            }
+            private void showShot() {
+              if (CaptureService.status == null) return;
+              out.setText(CaptureService.status);
+              shot.setImageBitmap(CaptureService.image);
+            }
+            @Override protected void onResume() { super.onResume(); if (shot != null) showShot(); }
 
             private void start() {
               try {
@@ -202,6 +227,51 @@ jobs:
               send("quit");
               if (engine != null) engine.destroy();
               super.onDestroy();
+            }
+          }
+          EOF
+          cat > app/src/main/java/app/queststockfish/CaptureService.java <<'EOF'
+          package app.queststockfish;
+          import android.app.*;
+          import android.content.Intent;
+          import android.graphics.*;
+          import android.media.*;
+          import android.media.projection.*;
+          import android.os.*;
+
+          public class CaptureService extends Service {
+            static Bitmap image;
+            static String status;
+            @Override public IBinder onBind(Intent i) { return null; }
+            @Override public int onStartCommand(Intent i, int flags, int id) {
+              try {
+                getSystemService(NotificationManager.class).createNotificationChannel(
+                    new NotificationChannel("c", "Capture", NotificationManager.IMPORTANCE_LOW));
+                startForeground(1, new Notification.Builder(this, "c").setContentTitle("Capturing")
+                    .setSmallIcon(android.R.drawable.ic_menu_camera).build(),
+                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
+                MediaProjection mp = getSystemService(MediaProjectionManager.class)
+                    .getMediaProjection(i.getIntExtra("code", 0), i.getParcelableExtra("data"));
+                Handler h = new Handler(Looper.getMainLooper());
+                mp.registerCallback(new MediaProjection.Callback() {}, h);
+                ImageReader r = ImageReader.newInstance(1280, 720, PixelFormat.RGBA_8888, 2);
+                mp.createVirtualDisplay("shot", 1280, 720, 160, 0, r.getSurface(), null, h);
+                h.postDelayed(() -> {
+                  try (Image im = r.acquireLatestImage()) {
+                    if (im == null) status = "No picture received";
+                    else {
+                      Image.Plane p = im.getPlanes()[0];
+                      Bitmap b = Bitmap.createBitmap(p.getRowStride() / p.getPixelStride(), 720, Bitmap.Config.ARGB_8888);
+                      b.copyPixelsFromBuffer(p.getBuffer());
+                      image = Bitmap.createBitmap(b, 0, 0, 1280, 720);
+                      status = "Captured. Is the chessboard visible below?";
+                    }
+                  } catch (Exception e) { status = "Capture failed: " + e; }
+                  mp.stop();
+                  stopSelf();
+                }, 10000);
+              } catch (Exception e) { status = "Capture failed: " + e; stopSelf(); }
+              return START_NOT_STICKY;
             }
           }
           EOF
