@@ -42,6 +42,7 @@ jobs:
             }
             packaging { jniLibs { useLegacyPackaging true } }
           }
+          dependencies { implementation 'org.opencv:opencv:4.10.0' }
           EOF
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android" android:installLocation="auto">
@@ -72,8 +73,6 @@ jobs:
           public class MainActivity extends Activity {
             private TextView text;
             private ImageView view;
-            private final float[] taps = new float[8];
-            private int count;
             private final Handler h = new Handler(Looper.getMainLooper());
 
             @Override public void onCreate(Bundle b) {
@@ -89,21 +88,9 @@ jobs:
               v.addView(black);
               button(v, "Start", () -> startActivityForResult(
                   getSystemService(android.media.projection.MediaProjectionManager.class).createScreenCaptureIntent(), 1));
-              button(v, "Redo corners (keeps moves)", () -> { count = 0; CaptureService.board = null; CaptureService.calib = CaptureService.frame; });
-              button(v, "New game", () -> CaptureService.newGame = true);
+              button(v, "New game", () -> { CaptureService.board = null; CaptureService.calib = null; CaptureService.newGame = true; });
               view = new ImageView(this);
               view.setAdjustViewBounds(true);
-              view.setOnTouchListener((x, e) -> {
-                if (e.getAction() != android.view.MotionEvent.ACTION_DOWN || CaptureService.calib == null || CaptureService.board != null) return true;
-                taps[count * 2] = e.getX() * 1280 / view.getWidth();
-                taps[count * 2 + 1] = e.getY() * 720 / view.getHeight();
-                if (++count == 4) {
-                  Matrix m = new Matrix();
-                  if (m.setPolyToPoly(new float[] {0, 0, 8, 0, 8, 8, 0, 8}, 0, taps, 0, 4)) CaptureService.board = m;
-                  count = 0;
-                }
-                return true;
-              });
               v.addView(view);
               ScrollView s = new ScrollView(this);
               s.addView(v);
@@ -119,9 +106,7 @@ jobs:
             }
 
             private void refresh() {
-              String[] corner = {"a8", "h8", "h1", "a1"};
-              boolean setup = CaptureService.calib != null && CaptureService.board == null;
-              text.setText(setup ? "Tap the outer corner of " + corner[count] : CaptureService.status);
+              text.setText(CaptureService.status);
               Bitmap c = CaptureService.calib;
               if (c != null) {
                 Bitmap pic = c.copy(Bitmap.Config.ARGB_8888, true);
@@ -195,6 +180,26 @@ jobs:
               return START_NOT_STICKY;
             }
 
+            static Matrix find(Bitmap b, boolean black) {
+              org.opencv.core.Mat rgba = new org.opencv.core.Mat(), gray = new org.opencv.core.Mat();
+              org.opencv.android.Utils.bitmapToMat(b, rgba);
+              org.opencv.imgproc.Imgproc.cvtColor(rgba, gray, org.opencv.imgproc.Imgproc.COLOR_RGBA2GRAY);
+              org.opencv.core.MatOfPoint2f found = new org.opencv.core.MatOfPoint2f();
+              if (!org.opencv.calib3d.Calib3d.findChessboardCornersSB(gray, new org.opencv.core.Size(7, 3), found)) return null;
+              org.opencv.core.Point[] p = found.toArray();
+              if (p[6].x < p[0].x)
+                for (int row = 0; row < 3; row++) Collections.reverse(Arrays.asList(p).subList(row * 7, row * 7 + 7));
+              if (p[14].y < p[0].y)
+                for (int k = 0; k < 7; k++) { org.opencv.core.Point t = p[k]; p[k] = p[k + 14]; p[k + 14] = t; }
+              float[] pic = {(float) p[0].x, (float) p[0].y, (float) p[6].x, (float) p[6].y,
+                  (float) p[20].x, (float) p[20].y, (float) p[14].x, (float) p[14].y};
+              Matrix m = new Matrix();
+              if (!m.setPolyToPoly(new float[] {1, 3, 7, 3, 7, 5, 1, 5}, 0, pic, 0, 4)) return null;
+              if (black) m.preRotate(180, 4, 4);
+              return m;
+            }
+
+
             private void grab(ImageReader r) {
               try (Image im = r.acquireLatestImage()) {
                 if (im == null) return;
@@ -259,6 +264,7 @@ jobs:
 
             private void loop(ImageReader r) {
               try {
+                if (!org.opencv.android.OpenCVLoader.initLocal()) throw new IOException("OpenCV failed to load");
                 engine = new ProcessBuilder(getApplicationInfo().nativeLibraryDir + "/libstockfish.so")
                     .redirectErrorStream(true).start();
                 from = new BufferedReader(new InputStreamReader(engine.getInputStream()));
@@ -272,12 +278,16 @@ jobs:
                 int[][] ref = null, last = null;
                 Matrix used = null;
                 boolean analyze = false;
-                status = "Open your game. Picture is taken in 10 s.";
+                status = "Open your game. Finding the board in 10 s.";
                 Thread.sleep(10000);
                 while (run) {
                   grab(r);
                   Matrix m = board;
-                  if (calib == null && frame != null) { calib = frame; status = "Return to this app and tap the corners"; }
+                  if (m == null && frame != null) {
+                    Matrix f = find(frame, black);
+                    if (f == null) status = "Looking for the board. Show the starting position.";
+                    else { calib = frame; board = f; status = "Board found"; tts.speak(status, TextToSpeech.QUEUE_FLUSH, null, "b"); }
+                  }
                   if (m != null) {
                     if (newGame || pos == null) {
                       newGame = false;
@@ -299,7 +309,7 @@ jobs:
                       int[] d = new int[64];
                       int changed = 0;
                       for (int s = 0; s < 64; s++) { d[s] = diff(now[s], ref[s]); if (d[s] > 18) changed++; }
-                      if (changed > 10) status = "View moved or board covered. Look back, or redo the corners.";
+                      if (changed > 10) status = "View moved or board covered. Look back to your starting view.";
                       else if (changed >= 2) {
                         List<String> legal = new ArrayList<>();
                         send("position startpos moves" + history);
