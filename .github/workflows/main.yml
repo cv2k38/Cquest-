@@ -169,7 +169,7 @@ jobs:
             private volatile boolean run;
             private BufferedReader from;
             private Writer to;
-            private Process engine;
+            private java.lang.Process engine;
             private TextToSpeech tts;
 
             @Override public IBinder onBind(Intent i) { return null; }
