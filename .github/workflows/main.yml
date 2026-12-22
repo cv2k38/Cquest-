@@ -47,6 +47,7 @@ jobs:
           <manifest xmlns:android="http://schemas.android.com/apk/res/android" android:installLocation="auto">
             <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
             <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
+            <queries><intent><action android:name="android.intent.action.TTS_SERVICE"/></intent></queries>
             <application android:label="QuestStockfish" android:extractNativeLibs="true">
               <meta-data android:name="com.oculus.supportedDevices" android:value="quest3|quest3s"/>
               <activity android:name=".MainActivity" android:exported="true">
@@ -60,174 +61,92 @@ jobs:
             </application>
           </manifest>
           EOF
-          cat > app/src/main/java/app/queststockfish/Fen.java <<'EOF'
-          package app.queststockfish;
-          public final class Fen {
-            /** Returns null if acceptable, otherwise the problem. */
-            public static String check(String fen) {
-              String[] p = fen.trim().split("\\s+");
-              if (p.length != 6 || fen.contains("\n")) return "FEN needs 6 fields";
-              String[] r = p[0].split("/", -1);
-              if (r.length != 8) return "Need 8 ranks";
-              int K = 0, k = 0;
-              for (int i = 0; i < 8; i++) {
-                int n = 0;
-                for (char c : r[i].toCharArray()) {
-                  if (c >= '1' && c <= '8') n += c - '0';
-                  else if ("prnbqkPRNBQK".indexOf(c) >= 0) n++;
-                  else return "Bad piece: " + c;
-                  if (c == 'K') K++;
-                  if (c == 'k') k++;
-                  if ((c == 'p' || c == 'P') && (i == 0 || i == 7)) return "Pawn on back rank";
-                }
-                if (n != 8) return "Rank " + (8 - i) + " is not 8 squares";
-              }
-              if (K != 1 || k != 1) return "Need one king each";
-              if (!p[1].matches("[wb]")) return "Side must be w or b";
-              if (!p[2].matches("-|K?Q?k?q?")) return "Bad castling field";
-              if (!p[3].matches("-|[a-h][36]")) return "Bad en passant field";
-              if (!p[4].matches("\\d{1,3}") || !p[5].matches("[1-9]\\d{0,3}")) return "Bad move counters";
-              return null;
-            }
-          }
-          EOF
           cat > app/src/main/java/app/queststockfish/MainActivity.java <<'EOF'
           package app.queststockfish;
           import android.app.Activity;
-          import android.os.Bundle;
-          import android.text.InputType;
+          import android.content.Intent;
+          import android.graphics.*;
+          import android.os.*;
           import android.widget.*;
-          import java.io.*;
-          import java.util.TreeMap;
 
           public class MainActivity extends Activity {
-            private Process engine;
-            private ImageView shot;
-            private Writer in;
-            private TextView out;
-            private boolean searching;
-            private final TreeMap<Integer, String> lines = new TreeMap<>();
+            private TextView text;
+            private ImageView view;
+            private final float[] taps = new float[8];
+            private int count;
+            private final Handler h = new Handler(Looper.getMainLooper());
 
             @Override public void onCreate(Bundle b) {
               super.onCreate(b);
               LinearLayout v = new LinearLayout(this);
               v.setOrientation(LinearLayout.VERTICAL);
-              v.setPadding(32, 32, 32, 32);
-              EditText fen = new EditText(this);
-              fen.setText("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
-              EditText depth = new EditText(this);
-              depth.setInputType(InputType.TYPE_CLASS_NUMBER);
-              depth.setText("18");
-              Button go = new Button(this);
-              go.setText("Analyze");
-              Button stop = new Button(this);
-              stop.setText("Stop");
-              out = new TextView(this);
-              out.setTextSize(20);
-              out.setTypeface(android.graphics.Typeface.MONOSPACE);
-              v.addView(fen); v.addView(depth); v.addView(go); v.addView(stop); v.addView(out);
-              Button cap = new Button(this);
-              cap.setText("Test screen capture (10 s delay)");
-              shot = new ImageView(this);
-              shot.setAdjustViewBounds(true);
-              v.addView(cap, 0); v.addView(shot, 1);
-              cap.setOnClickListener(x -> startActivityForResult(getSystemService(android.media.projection.MediaProjectionManager.class).createScreenCaptureIntent(), 1));
+              text = new TextView(this);
+              text.setTextSize(28);
+              v.addView(text);
+              CheckBox black = new CheckBox(this);
+              black.setText("I play Black");
+              black.setOnCheckedChangeListener((x, on) -> CaptureService.black = on);
+              v.addView(black);
+              button(v, "Start", () -> startActivityForResult(
+                  getSystemService(android.media.projection.MediaProjectionManager.class).createScreenCaptureIntent(), 1));
+              button(v, "Redo corners (keeps moves)", () -> { count = 0; CaptureService.board = null; CaptureService.calib = CaptureService.frame; });
+              button(v, "New game", () -> CaptureService.newGame = true);
+              view = new ImageView(this);
+              view.setAdjustViewBounds(true);
+              view.setOnTouchListener((x, e) -> {
+                if (e.getAction() != android.view.MotionEvent.ACTION_DOWN || CaptureService.calib == null || CaptureService.board != null) return true;
+                taps[count * 2] = e.getX() * 1280 / view.getWidth();
+                taps[count * 2 + 1] = e.getY() * 720 / view.getHeight();
+                if (++count == 4) {
+                  Matrix m = new Matrix();
+                  if (m.setPolyToPoly(new float[] {0, 0, 8, 0, 8, 8, 0, 8}, 0, taps, 0, 4)) CaptureService.board = m;
+                  count = 0;
+                }
+                return true;
+              });
+              v.addView(view);
               ScrollView s = new ScrollView(this);
               s.addView(v);
               setContentView(s);
-              go.setOnClickListener(x -> {
-                String f = fen.getText().toString().trim();
-                String err = Fen.check(f);
-                if (err != null) { out.setText(err); return; }
-                if (searching) { out.setText("Press Stop first"); return; }
-                int d;
-                try { d = Math.max(1, Math.min(30, Integer.parseInt(depth.getText().toString()))); }
-                catch (NumberFormatException e) { d = 18; }
-                lines.clear();
-                searching = true;
-                out.setText(board(f) + "\nThinking...");
-                send("position fen " + f);
-                send("go depth " + d);
-              });
-              stop.setOnClickListener(x -> send("stop"));
-              start();
+              h.post(this::refresh);
             }
 
-            @Override protected void onActivityResult(int req, int res, android.content.Intent data) {
-              if (res != RESULT_OK) { out.setText("Capture not allowed"); return; }
-              CaptureService.image = null;
-              CaptureService.status = "Waiting. Switch to your game now.";
-              out.setText(CaptureService.status);
-              startForegroundService(new android.content.Intent(this, CaptureService.class).putExtra("code", res).putExtra("data", data));
-              shot.postDelayed(this::showShot, 12000);
-            }
-            private void showShot() {
-              if (CaptureService.status == null) return;
-              out.setText(CaptureService.status);
-              shot.setImageBitmap(CaptureService.image);
-            }
-            @Override protected void onResume() { super.onResume(); if (shot != null) showShot(); }
-
-            private void start() {
-              try {
-                engine = new ProcessBuilder(getApplicationInfo().nativeLibraryDir + "/libstockfish.so")
-                    .redirectErrorStream(true).start();
-                in = new OutputStreamWriter(engine.getOutputStream());
-                send("uci");
-                send("setoption name Threads value 2");
-                send("setoption name Hash value 64");
-                send("setoption name MultiPV value 3");
-                send("isready");
-                new Thread(() -> {
-                  try (BufferedReader r = new BufferedReader(new InputStreamReader(engine.getInputStream()))) {
-                    String l;
-                    while ((l = r.readLine()) != null) { String line = l; runOnUiThread(() -> read(line)); }
-                  } catch (IOException ignored) { }
-                  runOnUiThread(() -> { searching = false; out.append("\nEngine stopped"); });
-                }).start();
-              } catch (IOException e) { out.setText("Engine failed: " + e.getMessage()); }
+            private void button(LinearLayout v, String label, Runnable r) {
+              Button b = new Button(this);
+              b.setText(label);
+              b.setOnClickListener(x -> r.run());
+              v.addView(b);
             }
 
-            private void read(String l) {
-              if (l.startsWith("bestmove")) { searching = false; out.append("\nBest move: " + l.split(" ")[1]); return; }
-              if (!l.startsWith("info ") || !l.contains(" pv ") || !l.contains(" score ")) return;
-              String[] t = l.split(" ");
-              String depth = "", score = "";
-              int n = 1;
-              for (int i = 0; i < t.length - 1; i++) {
-                if (t[i].equals("depth")) depth = t[i + 1];
-                if (t[i].equals("multipv")) n = Integer.parseInt(t[i + 1]);
-                if (t[i].equals("score")) score = t[i + 1].equals("mate")
-                    ? "mate " + t[i + 2] : String.format("%+.2f", Integer.parseInt(t[i + 2]) / 100.0);
-              }
-              lines.put(n, n + ". " + score + " d" + depth + ": " + l.substring(l.indexOf(" pv ") + 4));
-              String head = out.getText().toString().split("\n\n")[0];
-              out.setText(head + "\n\nScore is for the side to move\n" + String.join("\n", lines.values()));
-            }
-
-            private String board(String f) {
-              StringBuilder s = new StringBuilder();
-              for (String r : f.split(" ")[0].split("/")) {
-                for (char c : r.toCharArray()) {
-                  if (Character.isDigit(c)) for (int i = 0; i < c - '0'; i++) s.append(". ");
-                  else s.append(c).append(' ');
+            private void refresh() {
+              String[] corner = {"a8", "h8", "h1", "a1"};
+              boolean setup = CaptureService.calib != null && CaptureService.board == null;
+              text.setText(setup ? "Tap the outer corner of " + corner[count] : CaptureService.status);
+              Bitmap c = CaptureService.calib;
+              if (c != null) {
+                Bitmap pic = c.copy(Bitmap.Config.ARGB_8888, true);
+                Matrix m = CaptureService.board;
+                String best = CaptureService.best;
+                if (m != null && best != null) {
+                  Paint p = new Paint();
+                  p.setColor(0x9900FF00);
+                  Canvas canvas = new Canvas(pic);
+                  canvas.concat(m);
+                  for (int at = 0; at <= 2; at += 2) {
+                    int q = CaptureService.sq(best, at);
+                    canvas.drawRect(q % 8, q / 8, q % 8 + 1, q / 8 + 1, p);
+                  }
                 }
-                s.append('\n');
+                view.setImageBitmap(pic);
               }
-              return s.toString();
+              h.postDelayed(this::refresh, 1000);
             }
 
-            private void send(String c) {
-              if (in == null) return;
-              try { in.write(c + "\n"); in.flush(); }
-              catch (IOException e) { out.setText("Engine error: " + e.getMessage()); }
+            @Override protected void onActivityResult(int req, int res, Intent data) {
+              if (res == RESULT_OK) startForegroundService(new Intent(this, CaptureService.class).putExtra("code", res).putExtra("data", data));
             }
 
-            @Override protected void onDestroy() {
-              send("quit");
-              if (engine != null) engine.destroy();
-              super.onDestroy();
-            }
+            @Override protected void onDestroy() { h.removeCallbacksAndMessages(null); super.onDestroy(); }
           }
           EOF
           cat > app/src/main/java/app/queststockfish/CaptureService.java <<'EOF'
@@ -238,40 +157,200 @@ jobs:
           import android.media.*;
           import android.media.projection.*;
           import android.os.*;
+          import android.speech.tts.TextToSpeech;
+          import java.io.*;
+          import java.util.*;
 
           public class CaptureService extends Service {
-            static Bitmap image;
-            static String status;
+            static volatile Bitmap frame, calib;
+            static volatile Matrix board;
+            static volatile boolean black, newGame;
+            static volatile String status = "Press Start", best;
+            private volatile boolean run;
+            private BufferedReader from;
+            private Writer to;
+            private Process engine;
+            private TextToSpeech tts;
+
             @Override public IBinder onBind(Intent i) { return null; }
             @Override public int onStartCommand(Intent i, int flags, int id) {
+              if (run) return START_NOT_STICKY;
               try {
                 getSystemService(NotificationManager.class).createNotificationChannel(
                     new NotificationChannel("c", "Capture", NotificationManager.IMPORTANCE_LOW));
-                startForeground(1, new Notification.Builder(this, "c").setContentTitle("Capturing")
+                startForeground(1, new Notification.Builder(this, "c").setContentTitle("Watching board")
                     .setSmallIcon(android.R.drawable.ic_menu_camera).build(),
                     android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
                 MediaProjection mp = getSystemService(MediaProjectionManager.class)
                     .getMediaProjection(i.getIntExtra("code", 0), i.getParcelableExtra("data"));
-                Handler h = new Handler(Looper.getMainLooper());
-                mp.registerCallback(new MediaProjection.Callback() {}, h);
+                mp.registerCallback(new MediaProjection.Callback() {
+                  @Override public void onStop() { run = false; status = "Capture ended"; stopSelf(); }
+                }, new Handler(Looper.getMainLooper()));
                 ImageReader r = ImageReader.newInstance(1280, 720, PixelFormat.RGBA_8888, 2);
-                mp.createVirtualDisplay("shot", 1280, 720, 160, 0, r.getSurface(), null, h);
-                h.postDelayed(() -> {
-                  try (Image im = r.acquireLatestImage()) {
-                    if (im == null) status = "No picture received";
-                    else {
-                      Image.Plane p = im.getPlanes()[0];
-                      Bitmap b = Bitmap.createBitmap(p.getRowStride() / p.getPixelStride(), 720, Bitmap.Config.ARGB_8888);
-                      b.copyPixelsFromBuffer(p.getBuffer());
-                      image = Bitmap.createBitmap(b, 0, 0, 1280, 720);
-                      status = "Captured. Is the chessboard visible below?";
-                    }
-                  } catch (Exception e) { status = "Capture failed: " + e; }
-                  mp.stop();
-                  stopSelf();
-                }, 10000);
+                mp.createVirtualDisplay("board", 1280, 720, 160, 0, r.getSurface(), null, null);
+                tts = new TextToSpeech(this, s -> {});
+                run = true;
+                new Thread(() -> loop(r)).start();
               } catch (Exception e) { status = "Capture failed: " + e; stopSelf(); }
               return START_NOT_STICKY;
+            }
+
+            private void grab(ImageReader r) {
+              try (Image im = r.acquireLatestImage()) {
+                if (im == null) return;
+                Image.Plane p = im.getPlanes()[0];
+                Bitmap b = Bitmap.createBitmap(p.getRowStride() / p.getPixelStride(), 720, Bitmap.Config.ARGB_8888);
+                b.copyPixelsFromBuffer(p.getBuffer());
+                frame = Bitmap.createBitmap(b, 0, 0, 1280, 720);
+              }
+            }
+
+            /** 64 squares (0 = a8), 36 brightness samples from the middle of each. */
+            private int[][] sample(Bitmap b, Matrix m) {
+              int[][] out = new int[64][36];
+              float[] p = new float[2];
+              for (int s = 0; s < 64; s++)
+                for (int k = 0; k < 36; k++) {
+                  p[0] = s % 8 + .25f + (k % 6) * .1f;
+                  p[1] = s / 8 + .25f + (k / 6) * .1f;
+                  m.mapPoints(p);
+                  int c = b.getPixel(Math.max(0, Math.min(1279, (int) p[0])), Math.max(0, Math.min(719, (int) p[1])));
+                  out[s][k] = (Color.red(c) + Color.green(c) + Color.blue(c)) / 3;
+                }
+              return out;
+            }
+
+            private static int diff(int[] a, int[] b) {
+              int d = 0;
+              for (int k = 0; k < 36; k++) d += Math.abs(a[k] - b[k]);
+              return d / 36;
+            }
+
+            private void send(String s) throws IOException { to.write(s + "\n"); to.flush(); }
+            private String until(String start, List<String> moves) throws IOException {
+              String l;
+              while ((l = from.readLine()) != null) {
+                if (moves != null && l.matches("[a-h][1-8][a-h][1-8][qrbn]?: 1")) moves.add(l.split(":")[0]);
+                if (l.startsWith(start)) return l;
+              }
+              throw new IOException("Engine stopped");
+            }
+
+            static int sq(String m, int at) { return (8 - (m.charAt(at + 1) - '0')) * 8 + m.charAt(at) - 'a'; }
+
+            private static List<Integer> touched(char[] pos, String m) {
+              int a = sq(m, 0), b = sq(m, 2);
+              List<Integer> t = new ArrayList<>(Arrays.asList(a, b));
+              char piece = Character.toLowerCase(pos[a]);
+              if (piece == 'k' && Math.abs(a - b) == 2) { t.add(b > a ? a + 3 : a - 4); t.add((a + b) / 2); }
+              if (piece == 'p' && a % 8 != b % 8 && pos[b] == '.') t.add(a / 8 * 8 + b % 8);
+              return t;
+            }
+
+            private static void apply(char[] pos, String m) {
+              List<Integer> t = touched(pos, m);
+              int a = t.get(0), b = t.get(1);
+              char p = pos[a];
+              if (t.size() == 4) { pos[t.get(3)] = pos[t.get(2)]; pos[t.get(2)] = '.'; }
+              if (t.size() == 3) pos[t.get(2)] = '.';
+              pos[b] = m.length() == 5 ? (Character.isUpperCase(p) ? Character.toUpperCase(m.charAt(4)) : m.charAt(4)) : p;
+              pos[a] = '.';
+            }
+
+            private void loop(ImageReader r) {
+              try {
+                engine = new ProcessBuilder(getApplicationInfo().nativeLibraryDir + "/libstockfish.so")
+                    .redirectErrorStream(true).start();
+                from = new BufferedReader(new InputStreamReader(engine.getInputStream()));
+                to = new OutputStreamWriter(engine.getOutputStream());
+                send("uci");
+                send("setoption name Threads value 2");
+                send("isready");
+                until("readyok", null);
+                char[] pos = null;
+                String history = "";
+                int[][] ref = null, last = null;
+                Matrix used = null;
+                boolean analyze = false;
+                status = "Open your game. Picture is taken in 10 s.";
+                Thread.sleep(10000);
+                while (run) {
+                  grab(r);
+                  Matrix m = board;
+                  if (calib == null && frame != null) { calib = frame; status = "Return to this app and tap the corners"; }
+                  if (m != null) {
+                    if (newGame || pos == null) {
+                      newGame = false;
+                      pos = "rnbqkbnrpppppppp................................PPPPPPPPRNBQKBNR".toCharArray();
+                      history = "";
+                      used = null;
+                    }
+                    if (m != used) {
+                      used = m;
+                      ref = sample(calib, m);
+                      last = null;
+                      analyze = true;
+                    }
+                    int[][] now = sample(frame, m);
+                    boolean still = last != null;
+                    for (int s = 0; still && s < 64; s++) still = diff(now[s], last[s]) < 8;
+                    last = now;
+                    if (still) {
+                      int[] d = new int[64];
+                      int changed = 0;
+                      for (int s = 0; s < 64; s++) { d[s] = diff(now[s], ref[s]); if (d[s] > 18) changed++; }
+                      if (changed > 10) status = "View moved or board covered. Look back, or redo the corners.";
+                      else if (changed >= 2) {
+                        List<String> legal = new ArrayList<>();
+                        send("position startpos moves" + history);
+                        send("go perft 1");
+                        until("Nodes searched", legal);
+                        String pick = null;
+                        int top = 0, second = 0;
+                        for (String mv : legal) {
+                          if (mv.length() == 5 && mv.charAt(4) != 'q') continue;
+                          List<Integer> t = touched(pos, mv);
+                          int score = 0;
+                          for (int s : t) { if (d[s] <= 18) { score = -1; break; } score += d[s]; }
+                          if (score < 0) continue;
+                          score /= t.size();
+                          if (score > top) { second = top; top = score; pick = mv; } else if (score > second) second = score;
+                        }
+                        if (pick != null && top > second * 11 / 10) {
+                          apply(pos, pick);
+                          history += " " + pick;
+                          ref = now;
+                          analyze = true;
+                          best = null;
+                          status = "Saw " + pick;
+                        } else status = "Unsure which move was made";
+                      }
+                    }
+                    boolean mine = (history.length() - history.replace(" ", "").length()) % 2 == (black ? 1 : 0);
+                    if (analyze && mine) {
+                      send("position startpos moves" + history);
+                      send("go movetime 2000");
+                      String mv = until("bestmove", null).split(" ")[1];
+                      if (mv.equals("(none)")) status = "Game over";
+                      else {
+                        best = mv;
+                        String say = mv.substring(0, 2) + " to " + mv.substring(2, 4);
+                        status = "BEST MOVE: " + say + (mv.length() == 5 ? " (promote " + mv.charAt(4) + ")" : "");
+                        tts.speak(say, TextToSpeech.QUEUE_FLUSH, null, "m");
+                      }
+                    }
+                    analyze = false;
+                  }
+                  Thread.sleep(700);
+                }
+              } catch (Exception e) { status = "Stopped: " + e; }
+            }
+
+            @Override public void onDestroy() {
+              run = false;
+              if (engine != null) engine.destroy();
+              if (tts != null) tts.shutdown();
+              board = null; calib = null; best = null;
             }
           }
           EOF
