@@ -200,6 +200,51 @@ jobs:
             }
 
 
+            /** Warps the live frame to line up with the setup picture (small head movements). */
+            static Bitmap align(Bitmap ref, Bitmap live) {
+              try {
+                org.opencv.core.Mat a = new org.opencv.core.Mat(), b = new org.opencv.core.Mat(), full = new org.opencv.core.Mat();
+                org.opencv.android.Utils.bitmapToMat(ref, a);
+                org.opencv.android.Utils.bitmapToMat(live, full);
+                org.opencv.imgproc.Imgproc.cvtColor(a, a, org.opencv.imgproc.Imgproc.COLOR_RGBA2GRAY);
+                org.opencv.imgproc.Imgproc.cvtColor(full, b, org.opencv.imgproc.Imgproc.COLOR_RGBA2GRAY);
+                org.opencv.core.Size half = new org.opencv.core.Size(640, 360);
+                org.opencv.imgproc.Imgproc.resize(a, a, half);
+                org.opencv.imgproc.Imgproc.resize(b, b, half);
+                org.opencv.core.Mat w = org.opencv.core.Mat.eye(3, 3, org.opencv.core.CvType.CV_32F);
+                org.opencv.video.Video.findTransformECC(a, b, w, org.opencv.video.Video.MOTION_HOMOGRAPHY,
+                    new org.opencv.core.TermCriteria(3, 50, 1e-4), new org.opencv.core.Mat(), 5);
+                w.put(0, 2, w.get(0, 2)[0] * 2); w.put(1, 2, w.get(1, 2)[0] * 2);
+                w.put(2, 0, w.get(2, 0)[0] / 2); w.put(2, 1, w.get(2, 1)[0] / 2);
+                org.opencv.core.Mat out = new org.opencv.core.Mat();
+                org.opencv.imgproc.Imgproc.warpPerspective(full, out, w, full.size(), 1 + 16);
+                Bitmap result = Bitmap.createBitmap(1280, 720, Bitmap.Config.ARGB_8888);
+                org.opencv.android.Utils.matToBitmap(out, result);
+                return result;
+              } catch (Exception e) { return live; }
+            }
+
+            private List<String> legal(String history) throws IOException {
+              List<String> list = new ArrayList<>();
+              send("position startpos moves" + history);
+              send("go perft 1");
+              until("Nodes searched", list);
+              list.removeIf(x -> x.length() == 5 && x.charAt(4) != 'q');
+              return list;
+            }
+
+            /** Total change over the squares this position alters, or -1 if one of them looks unchanged. */
+            private static int score(char[] before, char[] after, int[] d) {
+              int sum = 0;
+              for (int s = 0; s < 64; s++)
+                if (before[s] != after[s]) {
+                  if (d[s] <= 12) return -1;
+                  sum += d[s];
+                }
+              return sum;
+            }
+
+
             private void grab(ImageReader r) {
               try (Image im = r.acquireLatestImage()) {
                 if (im == null) return;
@@ -301,39 +346,50 @@ jobs:
                       last = null;
                       analyze = true;
                     }
-                    int[][] now = sample(frame, m);
+                    int[][] now = sample(align(calib, frame), m);
                     boolean still = last != null;
                     for (int s = 0; still && s < 64; s++) still = diff(now[s], last[s]) < 8;
                     last = now;
                     if (still) {
                       int[] d = new int[64];
                       int changed = 0;
-                      for (int s = 0; s < 64; s++) { d[s] = diff(now[s], ref[s]); if (d[s] > 18) changed++; }
-                      if (changed > 10) status = "View moved or board covered. Look back to your starting view.";
+                      for (int s = 0; s < 64; s++) { d[s] = diff(now[s], ref[s]); if (d[s] > 12) changed++; }
+                      if (changed > 16) status = "View moved or board covered (" + changed + " squares). Look back.";
                       else if (changed >= 2) {
-                        List<String> legal = new ArrayList<>();
-                        send("position startpos moves" + history);
-                        send("go perft 1");
-                        until("Nodes searched", legal);
                         String pick = null;
-                        int top = 0, second = 0;
-                        for (String mv : legal) {
-                          if (mv.length() == 5 && mv.charAt(4) != 'q') continue;
-                          List<Integer> t = touched(pos, mv);
-                          int score = 0;
-                          for (int s : t) { if (d[s] <= 18) { score = -1; break; } score += d[s]; }
-                          if (score < 0) continue;
-                          score /= t.size();
-                          if (score > top) { second = top; top = score; pick = mv; } else if (score > second) second = score;
+                        char[] result = null;
+                        int top = 0, second = 0, explained = 0;
+                        List<String> first = legal(history);
+                        for (int depth = 1; depth <= 2; depth++) {
+                          if (depth == 2 && pick != null && changed - explained <= 1) break;
+                          for (String mv : first) {
+                            if (d[sq(mv, 0)] <= 12) continue;
+                            char[] one = pos.clone();
+                            apply(one, mv);
+                            List<String> next = depth == 1 ? Collections.singletonList("") : legal(history + " " + mv);
+                            for (String reply : next) {
+                              char[] two = one.clone();
+                              if (depth == 2) apply(two, reply);
+                              int value = score(pos, two, d);
+                              if (value > top) {
+                                if (!Arrays.equals(two, result)) second = top;
+                                top = value;
+                                result = two;
+                                pick = depth == 1 ? " " + mv : " " + mv + " " + reply;
+                                explained = 0;
+                                for (int s = 0; s < 64; s++) if (pos[s] != two[s]) explained++;
+                              } else if (value > second && !Arrays.equals(two, result)) second = value;
+                            }
+                          }
                         }
-                        if (pick != null && top > second * 11 / 10) {
-                          apply(pos, pick);
-                          history += " " + pick;
+                        if (pick != null && top > second * 21 / 20) {
+                          pos = result;
+                          history += pick;
                           ref = now;
                           analyze = true;
                           best = null;
-                          status = "Saw " + pick;
-                        } else status = "Unsure which move was made";
+                          status = "Saw" + pick;
+                        } else status = "Unsure what moved (" + changed + " squares changed)";
                       }
                     }
                     boolean mine = (history.length() - history.replace(" ", "").length()) % 2 == (black ? 1 : 0);
@@ -351,7 +407,7 @@ jobs:
                     }
                     analyze = false;
                   }
-                  Thread.sleep(700);
+                  Thread.sleep(400);
                 }
               } catch (Exception e) { status = "Stopped: " + e; }
             }
